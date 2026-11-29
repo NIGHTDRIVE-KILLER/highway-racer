@@ -1,0 +1,674 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=320, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Highway Limits">
+<title>Highway Limits</title>
+<style>
+  * {
+    box-sizing: border-box;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background-color: #0b0c10;
+    overflow: hidden;
+    font-family: "Courier New", Courier, monospace;
+    text-align: center;
+  }
+  #wrap {
+    position: relative;
+    width: 320px;
+    height: 480px;
+    margin: 0 auto;
+    background-color: #1a1c24;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: 320px;
+    height: 480px;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="320" height="480"></canvas>
+</div>
+
+<script>
+(function() {
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+
+  // 320x480 fixed viewport for crisp, lag-free iPhone 4S rendering
+  var W = 320;
+  var H = 480;
+  var ROAD_X = 36;
+  var ROAD_W = 248;
+  var LANE_W = ROAD_W / 4; // 62px per lane (4 highway lanes)
+  var LANES = [
+    ROAD_X + LANE_W * 0.5,
+    ROAD_X + LANE_W * 1.5,
+    ROAD_X + LANE_W * 2.5,
+    ROAD_X + LANE_W * 3.5
+  ];
+
+  // Game Settings (toggled on start screen)
+  var twoWay = false; // false = One-Way, true = Two-Way (+25% pts)
+  var themeIndex = 0; // 0 = DAY, 1 = SUNSET, 2 = NIGHT
+  var THEMES = [
+    { name: 'DAY', grass: '#2d6a3e', road: '#3a3d45', line: '#e6e6e6', center: '#f5b041', skyTint: null },
+    { name: 'SUNSET', grass: '#5c3a2e', road: '#332d38', line: '#ffd2a6', center: '#ff7b54', skyTint: 'rgba(255,110,50,0.12)' },
+    { name: 'NIGHT', grass: '#0f1b17', road: '#191b22', line: '#7f8c8d', center: '#d4ac0d', skyTint: 'rgba(5,10,25,0.45)' }
+  ];
+
+  // Game State
+  var state = 'START'; // START, PLAY, OVER
+  var score = 0;
+  var highScore = 0;
+  var nearMissCount = 0;
+  var combo = 1;
+  var comboTimer = 0;
+  var popupText = '';
+  var popupTimer = 0;
+
+  // Player Car
+  var car = {
+    x: LANES[2],
+    y: 345,
+    w: 28,
+    h: 50,
+    vx: 0,
+    speed: 90, // km/h
+    minSpeed: 55,
+    maxSpeed: 210,
+    nitro: 100, // 0..100
+    nitroActive: false,
+    tilt: 0
+  };
+
+  // Controls State (Multi-touch supported)
+  var keys = { left: false, right: false, gas: false, brake: false, nitro: false };
+  var touchBtns = { left: false, right: false, brake: false, gas: false, nitro: false };
+
+  // Road & Traffic
+  var roadScroll = 0;
+  var traffic = [];
+  var spawnDist = 0;
+  var CAR_COLORS = ['#e74c3c', '#3498db', '#f1c40f', '#9b59b6', '#ecf0f1', '#1abc9c', '#e67e22'];
+
+  // Safe localStorage for iOS Safari
+  try {
+    var saved = localStorage.getItem('highwayLimitsBest');
+    if (saved) highScore = parseInt(saved, 10) || 0;
+  } catch (e) {}
+
+  function saveBest(val) {
+    try {
+      localStorage.setItem('highwayLimitsBest', String(val));
+    } catch (e) {}
+  }
+
+  // Retro Web Audio Engine (ES5 safe)
+  var AudioCtx = window.AudioContext || window.webkitAudioContext;
+  var audioCtx = null;
+
+  function playTone(type) {
+    if (!AudioCtx) return;
+    try {
+      if (!audioCtx) audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      var osc = audioCtx.createOscillator();
+      var gain = audioCtx.createGain();
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      var now = audioCtx.currentTime;
+
+      if (type === 'nearmiss') {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(520, now);
+        osc.frequency.exponentialRampToValueAtTime(980, now + 0.14);
+        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+        osc.start(now);
+        osc.stop(now + 0.15);
+      } else if (type === 'nitro') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(140, now);
+        osc.frequency.exponentialRampToValueAtTime(320, now + 0.22);
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.23);
+        osc.start(now);
+        osc.stop(now + 0.23);
+      } else if (type === 'crash') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(130, now);
+        osc.frequency.exponentialRampToValueAtTime(32, now + 0.4);
+        gain.gain.setValueAtTime(0.22, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+        osc.start(now);
+        osc.stop(now + 0.4);
+      } else if (type === 'click') {
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(440, now);
+        gain.gain.setValueAtTime(0.06, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+        osc.start(now);
+        osc.stop(now + 0.05);
+      }
+    } catch (e) {}
+  }
+
+  function resetGame() {
+    score = 0;
+    nearMissCount = 0;
+    combo = 1;
+    comboTimer = 0;
+    popupText = '';
+    popupTimer = 0;
+    car.x = LANES[2];
+    car.vx = 0;
+    car.speed = 95;
+    car.nitro = 100;
+    car.nitroActive = false;
+    car.tilt = 0;
+    traffic = [];
+    spawnDist = 0;
+    state = 'PLAY';
+    playTone('click');
+  }
+
+  // Input Handling (Multi-touch buttons + Start Screen Taps)
+  function getCanvasCoords(clientX, clientY) {
+    var rect = canvas.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left) * (W / rect.width),
+      y: (clientY - rect.top) * (H / rect.height)
+    };
+  }
+
+  function updateTouches(touchList) {
+    touchBtns.left = false;
+    touchBtns.right = false;
+    touchBtns.brake = false;
+    touchBtns.gas = false;
+    touchBtns.nitro = false;
+
+    for (var i = 0; i < touchList.length; i++) {
+      var pt = getCanvasCoords(touchList[i].clientX, touchList[i].clientY);
+      // Bottom control zone (y >= 395)
+      if (pt.y >= 395) {
+        if (pt.x < 78) {
+          touchBtns.left = true;
+        } else if (pt.x < 156) {
+          touchBtns.right = true;
+        } else if (pt.x < 210) {
+          touchBtns.brake = true;
+        } else if (pt.x < 264) {
+          touchBtns.nitro = true;
+        } else {
+          touchBtns.gas = true;
+        }
+      } else {
+        // Upper screen tap steering fallback
+        if (pt.x < W * 0.5) {
+          touchBtns.left = true;
+        } else {
+          touchBtns.right = true;
+        }
+      }
+    }
+  }
+
+  function handleMenuTap(pt) {
+    if (state === 'START') {
+      // Traffic Mode toggle button (y: 225..260)
+      if (pt.y >= 222 && pt.y <= 262) {
+        twoWay = !twoWay;
+        playTone('click');
+        return;
+      }
+      // Time of Day toggle button (y: 270..308)
+      if (pt.y >= 268 && pt.y <= 310) {
+        themeIndex = (themeIndex + 1) % THEMES.length;
+        playTone('click');
+        return;
+      }
+      // Start Race button
+      resetGame();
+    } else if (state === 'OVER') {
+      // Change Mode button (y: 315..350)
+      if (pt.y >= 312 && pt.y <= 352) {
+        state = 'START';
+        playTone('click');
+        return;
+      }
+      resetGame();
+    }
+  }
+
+  canvas.addEventListener('touchstart', function(e) {
+    e.preventDefault();
+    if (state !== 'PLAY') {
+      if (e.touches.length > 0) {
+        handleMenuTap(getCanvasCoords(e.touches[0].clientX, e.touches[0].clientY));
+      }
+      return;
+    }
+    updateTouches(e.touches);
+  }, false);
+
+  canvas.addEventListener('touchmove', function(e) {
+    e.preventDefault();
+    if (state === 'PLAY') {
+      updateTouches(e.touches);
+    }
+  }, false);
+
+  canvas.addEventListener('touchend', function(e) {
+    e.preventDefault();
+    if (state === 'PLAY') {
+      updateTouches(e.touches);
+    }
+  }, false);
+
+  canvas.addEventListener('mousedown', function(e) {
+    var pt = getCanvasCoords(e.clientX, e.clientY);
+    if (state !== 'PLAY') {
+      handleMenuTap(pt);
+      return;
+    }
+    updateTouches([{ clientX: e.clientX, clientY: e.clientY }]);
+  }, false);
+
+  canvas.addEventListener('mouseup', function() {
+    touchBtns.left = false;
+    touchBtns.right = false;
+    touchBtns.brake = false;
+    touchBtns.gas = false;
+    touchBtns.nitro = false;
+  }, false);
+
+  // Desktop Keyboard Support
+  document.addEventListener('keydown', function(e) {
+    var c = e.keyCode;
+    if (state !== 'PLAY') {
+      if (c === 32 || c === 13) resetGame();
+      return;
+    }
+    if (c === 37 || c === 65) keys.left = true;
+    if (c === 39 || c === 68) keys.right = true;
+    if (c === 38 || c === 87) keys.gas = true;
+    if (c === 40 || c === 83) keys.brake = true;
+    if (c === 78 || c === 70 || c === 32) keys.nitro = true;
+  }, false);
+
+  document.addEventListener('keyup', function(e) {
+    var c = e.keyCode;
+    if (c === 37 || c === 65) keys.left = false;
+    if (c === 39 || c === 68) keys.right = false;
+    if (c === 38 || c === 87) keys.gas = false;
+    if (c === 40 || c === 83) keys.brake = false;
+    if (c === 78 || c === 70 || c === 32) keys.nitro = false;
+  }, false);
+
+  function spawnTrafficWave() {
+    // Spawn 1 or 2 cars, always leaving at least 2 lanes clear so player can weave
+    var blockedA = Math.floor(Math.random() * 4);
+    var blockedB = Math.random() < 0.55 ? (blockedA + 1 + Math.floor(Math.random() * 3)) % 4 : -1;
+    var lanesToSpawn = blockedB === -1 ? [blockedA] : [blockedA, blockedB];
+
+    for (var i = 0; i < lanesToSpawn.length; i++) {
+      var ln = lanesToSpawn[i];
+      var oncoming = twoWay && (ln === 0 || ln === 1);
+      var isTruck = Math.random() < 0.22;
+      var spd = oncoming ? (55 + Math.random() * 35) : (45 + Math.random() * 45);
+
+      traffic.push({
+        lane: ln,
+        x: LANES[ln],
+        y: -70 - Math.random() * 30,
+        w: isTruck ? 32 : 27,
+        h: isTruck ? 68 : 48,
+        speed: spd,
+        oncoming: oncoming,
+        isTruck: isTruck,
+        color: isTruck ? '#bdc3c7' : CAR_COLORS[Math.floor(Math.random() * CAR_COLORS.length)],
+        nearMissed: false
+      });
+    }
+  }
+
+  function triggerPopup(text) {
+    popupText = text;
+    popupTimer = 45;
+  }
+
+  function update() {
+    var steerLeft = keys.left || touchBtns.left;
+    var steerRight = keys.right || touchBtns.right;
+    var gas = keys.gas || touchBtns.gas;
+    var brake = keys.brake || touchBtns.brake;
+    var wantNitro = keys.nitro || touchBtns.nitro;
+
+    if (state !== 'PLAY') {
+      roadScroll = (roadScroll + 4) % 40;
+      return;
+    }
+
+    // Nitro logic
+    if (wantNitro && car.nitro > 4) {
+      if (!car.nitroActive) playTone('nitro');
+      car.nitroActive = true;
+      car.nitro -= 0.75;
+      if (car.nitro < 0) car.nitro = 0;
+    } else {
+      car.nitroActive = false;
+      // Slowly regenerate nitro at high speed
+      if (car.speed > 125 && car.nitro < 100) {
+        car.nitro += 0.08;
+      }
+    }
+
+    // Speed & Acceleration
+    var effectiveMax = car.nitroActive ? 265 : car.maxSpeed;
+    if (car.nitroActive) {
+      car.speed += 2.2;
+    } else if (brake) {
+      car.speed -= 2.4;
+    } else if (gas) {
+      car.speed += 1.1;
+    } else {
+      // Natural highway cruise coasting
+      if (car.speed > 105) car.speed -= 0.35;
+      else if (car.speed < 95) car.speed += 0.4;
+    }
+
+    if (car.speed < car.minSpeed) car.speed = car.minSpeed;
+    if (car.speed > effectiveMax) car.speed = effectiveMax;
+
+    // Steering physics
+    var steerForce = 0.65 + (car.speed / 350);
+    if (steerLeft) {
+      car.vx -= steerForce;
+      car.tilt = -0.12;
+    } else if (steerRight) {
+      car.vx += steerForce;
+      car.tilt = 0.12;
+    } else {
+      car.tilt *= 0.75;
+    }
+
+    car.vx *= 0.82;
+    car.x += car.vx;
+
+    // Road barrier clamp
+    var minX = ROAD_X + car.w * 0.5 + 3;
+    var maxX = ROAD_X + ROAD_W - car.w * 0.5 - 3;
+    if (car.x < minX) { car.x = minX; car.vx = 0; }
+    if (car.x > maxX) { car.x = maxX; car.vx = 0; }
+
+    // Scroll & Distance Score
+    var pxPerFrame = car.speed * 0.075;
+    roadScroll = (roadScroll + pxPerFrame) % 40;
+    var modeMult = twoWay ? 1.25 : 1.0;
+    score += (car.speed * 0.012) * modeMult;
+
+    // Combo decay
+    if (comboTimer > 0) {
+      comboTimer--;
+      if (comboTimer === 0) combo = 1;
+    }
+    if (popupTimer > 0) popupTimer--;
+
+    // Spawn Traffic
+    spawnDist += pxPerFrame;
+    var gapNeeded = twoWay ? 165 : 145;
+    if (spawnDist >= gapNeeded) {
+      spawnDist = 0;
+      spawnTrafficWave();
+    }
+
+    // Update Traffic & Check Collisions / Near-Misses
+    for (var i = traffic.length - 1; i >= 0; i--) {
+      var t = traffic[i];
+      // Relative speed: oncoming moves faster toward player; same-direction moves slower
+      var relSpeed = t.oncoming ? (car.speed + t.speed) : (car.speed - t.speed);
+      t.y += relSpeed * 0.075;
+
+      var dx = Math.abs(car.x - t.x);
+      var dy = Math.abs(car.y - t.y);
+      var hitW = (car.w + t.w) * 0.44;
+      var hitH = (car.h + t.h) * 0.45;
+
+      // Crash check
+      if (dx < hitW && dy < hitH) {
+        playTone('crash');
+        var finalScore = Math.floor(score);
+        if (finalScore > highScore) {
+          highScore = finalScore;
+          saveBest(highScore);
+        }
+        state = 'OVER';
+        return;
+      }
+
+      // Near-Miss Overtake Bonus (passing close at >115 km/h)
+      if (!t.nearMissed && car.speed >= 115 && dy < hitH + 14 && dx >= hitW && dx < hitW + 22) {
+        t.nearMissed = true;
+        nearMissCount++;
+        var bonus = Math.round(50 * combo * modeMult);
+        score += bonus;
+        car.nitro = Math.min(100, car.nitro + 18);
+        combo = Math.min(5, combo + 1);
+        comboTimer = 180; // 3 seconds to chain next near-miss
+        playTone('nearmiss');
+        triggerPopup('NEAR MISS +' + bonus + ' (' + combo + 'x)');
+      }
+
+      if (t.y > H + 90 || t.y < -150) {
+        traffic.splice(i, 1);
+      }
+    }
+  }
+
+  function drawVehicle(x, y, w, h, color, isPlayer, oncoming, isTruck, tilt, isNight, nitroOn) {
+    ctx.save();
+    ctx.translate(x, y);
+    if (tilt) ctx.rotate(tilt);
+    if (oncoming) ctx.rotate(Math.PI);
+
+    // Drop shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(-w / 2 + 3, -h / 2 + 4, w, h);
+
+    // Nitro flame behind player car
+    if (isPlayer && nitroOn) {
+      var fl = 12 + Math.random() * 10;
+      ctx.fillStyle = '#00f0ff';
+      ctx.fillRect(-8, h / 2, 5, fl);
+      ctx.fillRect(3, h / 2, 5, fl);
+    }
+
+    // Night Headlight Beams
+    if (isNight) {
+      ctx.fillStyle = 'rgba(255, 250, 200, 0.16)';
+      ctx.beginPath();
+      ctx.moveTo(-w / 2 + 3, -h / 2);
+      ctx.lineTo(-w / 2 - 14, -h / 2 - 65);
+      ctx.lineTo(w / 2 + 14, -h / 2 - 65);
+      ctx.lineTo(w / 2 - 3, -h / 2);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Main Chassis
+    ctx.fillStyle = color;
+    ctx.fillRect(-w / 2, -h / 2, w, h);
+
+    // Roof / Windshield details
+    if (isTruck) {
+      ctx.fillStyle = '#95a5a6';
+      ctx.fillRect(-w / 2 + 3, -h / 2 + 16, w - 6, h - 20);
+      ctx.fillStyle = '#2c3e50';
+      ctx.fillRect(-w / 2 + 3, -h / 2 + 5, w - 6, 9);
+    } else {
+      // Racing stripe for player
+      if (isPlayer) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-2, -h / 2, 4, h);
+      }
+      // Front & rear windshields
+      ctx.fillStyle = '#1c2833';
+      ctx.fillRect(-w / 2 + 3, -h / 2 + 9, w - 6, 10);
+      ctx.fillRect(-w / 2 + 4, h / 2 - 12, w - 8, 7);
+    }
+
+    // Headlights (front) & Taillights (rear)
+    ctx.fillStyle = '#fff9c4';
+    ctx.fillRect(-w / 2 + 2, -h / 2, 5, 3);
+    ctx.fillRect(w / 2 - 7, -h / 2, 5, 3);
+
+    ctx.fillStyle = '#ff1744';
+    ctx.fillRect(-w / 2 + 2, h / 2 - 3, 5, 3);
+    ctx.fillRect(w / 2 - 7, h / 2 - 3, 5, 3);
+
+    ctx.restore();
+  }
+
+  function drawHUDAndControls() {
+    // Top Telemetry Bar
+    ctx.fillStyle = 'rgba(12, 14, 20, 0.85)';
+    ctx.fillRect(0, 0, W, 38);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 14px Courier New, monospace';
+    ctx.fillText('PTS:' + Math.floor(score), 8, 16);
+
+    ctx.fillStyle = '#f1c40f';
+    ctx.font = '11px Courier New, monospace';
+    ctx.fillText('BEST:' + highScore, 8, 31);
+
+    // Speedometer Center
+    ctx.textAlign = 'center';
+    ctx.fillStyle = car.nitroActive ? '#00f0ff' : '#2ecc71';
+    ctx.font = 'bold 16px Courier New, monospace';
+    ctx.fillText(Math.floor(car.speed) + ' KM/H', W / 2 + 6, 22);
+
+    // Nitro Bar Top Right
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#00f0ff';
+    ctx.font = 'bold 10px Courier New, monospace';
+    ctx.fillText('NITRO', W - 10, 13);
+    ctx.strokeStyle = '#00f0ff';
+    ctx.strokeRect(W - 64, 17, 54, 10);
+    ctx.fillStyle = car.nitroActive ? '#ffffff' : '#00f0ff';
+    ctx.fillRect(W - 62, 19, Math.floor((car.nitro / 100) * 50), 6);
+
+    // Near-Miss Popup Banner
+    if (popupTimer > 0) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffd000';
+      ctx.font = 'bold 14px Courier New, monospace';
+      ctx.fillText(popupText, W / 2, 62);
+    }
+
+    // Bottom Touch Pedals & Steering Controls (y: 400..476)
+    if (state === 'PLAY') {
+      var by = 402;
+      var bh = 72;
+
+      // Left Steer
+      ctx.fillStyle = touchBtns.left ? 'rgba(255,255,255,0.35)' : 'rgba(20,22,30,0.75)';
+      ctx.fillRect(4, by, 72, bh);
+      ctx.strokeStyle = '#7f8c8d';
+      ctx.strokeRect(4, by, 72, bh);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 22px Courier New, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('<', 40, by + 44);
+
+      // Right Steer
+      ctx.fillStyle = touchBtns.right ? 'rgba(255,255,255,0.35)' : 'rgba(20,22,30,0.75)';
+      ctx.fillRect(80, by, 72, bh);
+      ctx.strokeStyle = '#7f8c8d';
+      ctx.strokeRect(80, by, 72, bh);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('>', 116, by + 44);
+
+      // Brake Pedal
+      ctx.fillStyle = touchBtns.brake ? 'rgba(231,76,60,0.6)' : 'rgba(120,25,25,0.75)';
+      ctx.fillRect(158, by, 50, bh);
+      ctx.strokeStyle = '#e74c3c';
+      ctx.strokeRect(158, by, 50, bh);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 11px Courier New, monospace';
+      ctx.fillText('BRK', 183, by + 41);
+
+      // Nitro Button
+      ctx.fillStyle = car.nitroActive ? 'rgba(0,240,255,0.65)' : 'rgba(15,65,80,0.8)';
+      ctx.fillRect(212, by, 50, bh);
+      ctx.strokeStyle = '#00f0ff';
+      ctx.strokeRect(212, by, 50, bh);
+      ctx.fillStyle = '#00f0ff';
+      ctx.fillText('NOS', 237, by + 41);
+
+      // Gas Pedal
+      ctx.fillStyle = touchBtns.gas ? 'rgba(46,204,113,0.6)' : 'rgba(20,95,50,0.8)';
+      ctx.fillRect(266, by, 50, bh);
+      ctx.strokeStyle = '#2ecc71';
+      ctx.strokeRect(266, by, 50, bh);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('GAS', 291, by + 41);
+    }
+  }
+
+  function draw() {
+    var theme = THEMES[themeIndex];
+    var isNight = (themeIndex === 2);
+
+    // Grass / Shoulder
+    ctx.fillStyle = theme.grass;
+    ctx.fillRect(0, 0, W, H);
+
+    // Asphalt Road
+    ctx.fillStyle = theme.road;
+    ctx.fillRect(ROAD_X, 0, ROAD_W, H);
+
+    // Guardrails
+    ctx.fillStyle = '#95a5a6';
+    ctx.fillRect(ROAD_X - 5, 0, 5, H);
+    ctx.fillRect(ROAD_X + ROAD_W, 0, 5, H);
+
+    // Lane Markings
+    for (var y = -40 + roadScroll; y < H; y += 40) {
+      // Outer dashed white lines
+      ctx.fillStyle = theme.line;
+      ctx.fillRect(ROAD_X + LANE_W - 1, y, 2, 20);
+      ctx.fillRect(ROAD_X + LANE_W * 3 - 1, y, 2, 20);
+
+      // Center divider (double yellow if Two-Way, dashed white if One-Way)
+      if (twoWay) {
+        ctx.fillStyle = theme.center;
+        ctx.fillRect(ROAD_X + LANE_W * 2 - 3, y, 2, 40);
+        ctx.fillRect(ROAD_X + LANE_W * 2 + 1, y, 2, 40);
+      } else {
+        ctx.fillStyle = theme.line;
+        ctx.fillRect(ROAD_X + LANE_W * 2 - 1, y, 2, 20);
+      }
+    }
+
+    // Traffic Cars
+    for (var i = 0; i < traffic.length; i++) {
+      var t = traffic[i];
+      drawVehicle(t.x, t.y, t.w, t.h, t.color, false, t.oncoming, t.isTruck, 0, isNight, fals
